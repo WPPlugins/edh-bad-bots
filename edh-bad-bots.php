@@ -3,10 +3,10 @@
  * Plugin Name: EDH Bad Bots
  * Plugin URI: https://github.com/EncodeDotHost/edh-bad-bots
  * Description: This plugin is used to block bots that don't honor the robots.txt file from the site.
- * Version: 1.4.3
+ * Version: 1.7.3
  * Requires at least: 6.2
  * Requires PHP: 7.4
- * Tested up to: 6.8
+ * Tested up to: 6.9
  * Author: EncodeDotHost
  * Author URI: https://encode.host
  * Contributor: EncodeDotHost, nbwpuk
@@ -16,7 +16,7 @@
  * @package edh-bad-bots
  * @author EncodeDotHost
  * @contributor nbwpuk
- * @version 1.4.3
+ * @version 1.7.3
  * @link https://github.com/EncodeDotHost/edh-bad-bots
  * @license GPL v3 or later
  */
@@ -30,7 +30,7 @@ if(!defined('ABSPATH')) exit;
  */
 define( 'EDHBB_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'EDHBB_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'EDHBB_VERSION', '1.4.3' );
+define( 'EDHBB_VERSION', '1.7.3' );
 
 /**
  * Include core plugin files.
@@ -50,41 +50,34 @@ register_activation_hook( __FILE__, 'edhbb_activate_plugin' );
 register_deactivation_hook( __FILE__, 'edhbb_deactivate_plugin' );
 
 /**
- * Schedule hostname update cron job on activation.
+ * Register the cron action handler.
  */
 add_action( 'edhbb_update_hostnames_cron', 'edhbb_update_missing_hostnames' );
 
 /**
- * Schedule the cron event if it's not already scheduled.
- */
-if ( ! wp_next_scheduled( 'edhbb_update_hostnames_cron' ) ) {
-    wp_schedule_event( time(), 'hourly', 'edhbb_update_hostnames_cron' );
-}
-
-/**
  * Activation callback function.
- * This is where database tables and initial options are set up.
+ * Creates database tables and schedules the hostname resolution cron job.
  */
 function edhbb_activate_plugin() {
-    // Instantiate the database class and create tables.
     $edh_database = new EDHBB_Database();
     $edh_database->create_tables();
 
-    // You might also set up initial options here if needed.
+    // Schedule the hourly hostname resolution cron job once on activation.
+    if ( ! wp_next_scheduled( 'edhbb_update_hostnames_cron' ) ) {
+        wp_schedule_event( time(), 'hourly', 'edhbb_update_hostnames_cron' );
+    }
 }
 
 /**
  * Deactivation callback function.
- * This is where plugin-specific data can be cleaned up.
+ * Clears the cron job and removes .htaccess rules to leave the site clean.
  */
 function edhbb_deactivate_plugin() {
-    // Clear the scheduled cron job
     wp_clear_scheduled_hook( 'edhbb_update_hostnames_cron' );
-    
-    // Optionally, you can drop tables here. Be cautious with this as users might want to reactivate.
-    // For now, we'll leave it empty to preserve data on deactivation.
-    // $edh_database = new EDHBB_Database();
-    // $edh_database->drop_tables();
+
+    // Remove .htaccess block rules on deactivation, as advertised in the readme.
+    $edh_database = new EDHBB_Database();
+    $edh_database->remove_htaccess_block_rules( true );
 }
 
 /**
@@ -94,11 +87,30 @@ function edhbb_deactivate_plugin() {
 function edhbb_init_plugin() {
     $edh_database = new EDHBB_Database();
     $edh_blocker = new EDHBB_Blocker( $edh_database ); // Pass database instance to blocker
-    $edh_admin = new EDHBB_Admin( $edh_database );     // Pass database instance to admin
 
-    // Any other initializations can go here.
+    // Only load the admin class when inside the dashboard or handling admin-post/ajax
+    // requests — saves memory on every regular frontend page load.
+    if ( is_admin() ) {
+        $edh_admin = new EDHBB_Admin( $edh_database );
+    }
 }
 add_action( 'plugins_loaded', 'edhbb_init_plugin' );
+
+/**
+ * Run database migrations on every page load after a plugin update.
+ * The activation hook does not fire on automatic updates, so this version-based
+ * check ensures migrations (e.g. new columns) are applied regardless of how the
+ * plugin was updated.
+ */
+function edhbb_check_db_version() {
+    $current_db_version = get_option( 'edhbb_db_version', '1.0.0' );
+    if ( version_compare( $current_db_version, EDHBB_VERSION, '<' ) ) {
+        $edh_database = new EDHBB_Database();
+        $edh_database->create_tables(); // Runs dbDelta and migration logic
+        update_option( 'edhbb_db_version', EDHBB_VERSION );
+    }
+}
+add_action( 'plugins_loaded', 'edhbb_check_db_version' );
 
 /**
  * Background cron function to update missing hostnames.
@@ -106,34 +118,40 @@ add_action( 'plugins_loaded', 'edhbb_init_plugin' );
  */
 function edhbb_update_missing_hostnames() {
     $edh_database = new EDHBB_Database();
-    $edh_blocker = new EDHBB_Blocker( $edh_database );
-    
+
     // Get IPs without hostnames (limit to 5 per run to avoid timeouts)
-    $ips_without_hostnames = $edh_database->get_blocked_ips_without_hostnames( 5 );
-    
+    $ips_without_hostnames = $edh_database->get_blocked_ips_without_hostnames( 25 );
+
     if ( empty( $ips_without_hostnames ) ) {
         return; // Nothing to do
     }
-    
-    // Use reflection to access the private method (since we need the improved hostname resolution)
-    $reflection = new ReflectionClass( $edh_blocker );
-    $hostname_method = $reflection->getMethod( 'get_hostname_for_ip' );
-    $hostname_method->setAccessible( true );
-    
+
     foreach ( $ips_without_hostnames as $ip_address ) {
-        // Get hostname using the improved method
-        $hostname = $hostname_method->invoke( $edh_blocker, $ip_address );
-        
-        // Update the database with the resolved hostname (even if empty)
+        $hostname = EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
+
+        // FCrDNS verification in the background: if the resolved hostname belongs to a
+        // verified legitimate crawler, automatically remove it from the blocklist and
+        // whitelist it so it is never blocked again. This avoids synchronous DNS on
+        // frontend trap hits while still protecting legitimate crawlers.
+        if ( EDHBB_Blocker::is_verified_legitimate_crawler( $ip_address, $hostname ) ) {
+            $edh_database->remove_blocked_bot( $ip_address );
+            $edh_database->add_whitelisted_ip( $ip_address );
+            if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
+                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only logs when WP_DEBUG_LOG is enabled
+                error_log( '[EDH Bad Bots] Auto-whitelisted verified crawler: ' . $ip_address . ' (' . $hostname . ')' );
+            }
+            usleep( 100000 ); // 100ms delay
+            continue;
+        }
+
+        // Update the database with the resolved hostname
         $edh_database->update_blocked_bot_hostname( $ip_address, $hostname );
-        
-        // Log successful resolution if debug logging is enabled
+
         if ( ! empty( $hostname ) && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
             // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only logs when WP_DEBUG_LOG is enabled
             error_log( '[EDH Bad Bots] Background hostname resolution: ' . $ip_address . ' -> ' . $hostname );
         }
-        
-        // Small delay to prevent overwhelming DNS servers
+
         usleep( 100000 ); // 100ms delay
     }
 }
@@ -191,7 +209,7 @@ add_action( 'wp_footer', function() {
         // Output a visually hidden link with nofollow to act as a bot trap.
         // The link is styled to be invisible to human users but still present in the DOM for bots.
         echo '<div style="position: absolute; left: -9999px; overflow: hidden; height: 1px;">';
-        echo '<a href="' . esc_url( $trap_url ) . '" rel="nofollow" tabindex="-1">Sssshhh, secret bot trap!</a>';
+        echo '<a href="' . esc_url( $trap_url ) . '" rel="nofollow" tabindex="-1" aria-hidden="true">Sssshhh, secret bot trap!</a>';
         echo '</div>';
     }
 });

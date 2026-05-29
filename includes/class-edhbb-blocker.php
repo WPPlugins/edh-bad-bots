@@ -49,22 +49,11 @@ class EDHBB_Blocker {
      * @return string The user's IP address, or 'UNKNOWN' if it cannot be determined.
      */
     private function get_client_ip() {
-        $ip_address = 'UNKNOWN';
-
-        if ( isset( $_SERVER['HTTP_CLIENT_IP'] ) && ! empty( $_SERVER['HTTP_CLIENT_IP'] ) ) {
-            $ip_address = sanitize_text_field( wp_unslash( $_SERVER['HTTP_CLIENT_IP'] ) );
-        } elseif ( isset( $_SERVER['HTTP_X_FORWARDED_FOR'] ) && ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
-            $ip_address = explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) )[0]; // Take the first IP if multiple are listed
-        } elseif ( isset( $_SERVER['REMOTE_ADDR'] ) && ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
-            $ip_address = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
-        }
-
-        // Validate the IP address
+        $ip_address = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : 'UNKNOWN';
         if ( filter_var( $ip_address, FILTER_VALIDATE_IP ) ) {
             return $ip_address;
         }
-
-        return 'UNKNOWN'; // Return UNKNOWN if validation fails
+        return 'UNKNOWN';
     }
 
 
@@ -113,10 +102,12 @@ class EDHBB_Blocker {
         $site_path = $site_path ?? '';
         $expected_trap_path = rtrim( $site_path, '/' ) . '/' . $this->trap_url_hash . '/';
 
-        // Check if the current URL matches our trap URL.
-        // We use strpos to check if the trap path exists in the current URL,
-        // which helps in case of extra query parameters or slight variations.
-        if ( strpos( $current_url, $expected_trap_path ) !== false ) {
+        // Check if the current URL path exactly matches our trap path.
+        $parsed_current_url = wp_parse_url( $current_url );
+        $current_path = isset( $parsed_current_url['path'] ) ? $parsed_current_url['path'] : '';
+
+        if ( trim( $current_path, '/' ) === trim( $expected_trap_path, '/' ) ) {
+            header( 'X-Robots-Tag: noindex, nofollow' );
             $client_ip = $this->get_client_ip();
 
             // If IP is UNKNOWN or invalid, do not proceed.
@@ -129,78 +120,67 @@ class EDHBB_Blocker {
                 return;
             }
 
-            // Add the bot to the blocked list.
-            $hostname = $this->get_hostname_for_ip($client_ip);
-            $this->db->add_blocked_bot( $client_ip, $hostname );
-
-            // Immediately block the request after adding to the blocklist.
+            // Block immediately with empty hostname; the cron job resolves it in the background.
+            // FCrDNS verification runs in the background cron — if the resolved hostname turns
+            // out to belong to a legitimate crawler, the cron auto-removes and whitelists it.
+            $this->db->add_blocked_bot( $client_ip, '' );
             $this->block_request_action( $client_ip, true ); // Pass true to indicate it's a trap hit block
         }
     }
 
     /**
-     * Attempts to resolve hostname for an IP address using enhanced DNS lookup.
-     * Uses the new EDHBB_DNSLookup class with DoH support and fallback methods.
-     * 
-     * @param string $ip_address The IP address to resolve.
-     * @return string The hostname if resolved, empty string if failed.
+     * Verifies whether an IP belongs to a legitimate crawler using Forward-Confirmed Reverse DNS (FCrDNS).
+     *
+     * This is the method recommended by Google to verify Googlebot. It is intentionally
+     * called only from the background cron job — never on a live frontend request — to
+     * avoid synchronous DNS blocking calls under load.
+     *
+     * Steps:
+     * 1. Reverse DNS the IP to get a hostname (skipped if $hostname is already provided).
+     * 2. Check the hostname ends with a known trusted crawler domain.
+     * 3. Forward DNS the hostname back to an IP and confirm it matches the original.
+     *
+     * A filter hook `edhbb_trusted_crawler_domains` allows adding/removing trusted domains.
+     *
+     * @param string $ip       The IP address to verify.
+     * @param string $hostname Optional pre-resolved hostname (e.g. from a DoH lookup) to
+     *                         skip the synchronous gethostbyaddr() reverse-DNS step.
+     * @return bool True if the IP is a verified legitimate crawler, false otherwise.
      */
-    private function get_hostname_for_ip( $ip_address ) {
-        // Validate IP address first
-        if ( ! filter_var( $ip_address, FILTER_VALIDATE_IP ) ) {
-            return '';
+    public static function is_verified_legitimate_crawler( string $ip, string $hostname = '' ): bool {
+        // Step 1: Reverse DNS lookup (skipped when a hostname is already available)
+        if ( empty( $hostname ) || $hostname === '[No PTR Record]' ) {
+            $hostname = @gethostbyaddr( $ip );
+        }
+        if ( ! $hostname || $hostname === $ip ) {
+            return false; // No PTR record — cannot verify
         }
 
-        // Check if the DNSLookup class is available
-        if ( ! class_exists( 'EDHBB_DNSLookup' ) ) {
-            // Fallback to traditional method if class not loaded
-            return $this->traditional_hostname_lookup( $ip_address );
-        }
+        // Step 2: Check the hostname against known trusted crawler domains
+        $trusted_suffixes = apply_filters( 'edhbb_trusted_crawler_domains', [
+            '.googlebot.com',
+            '.google.com',
+            '.search.msn.com',
+            '.crawl.yahoo.net',
+            '.crawl.baidu.jp',
+            '.crawl.baidu.com',
+        ] );
 
-        // Use the DNS lookup method for blocked IPs
-        return EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
-    }
-
-    /**
-     * Traditional hostname lookup method as fallback.
-     * 
-     * @param string $ip_address The IP address to resolve.
-     * @return string The hostname if resolved, empty string if failed.
-     */
-    private function traditional_hostname_lookup( $ip_address ) {
-        // Check if dns_get_record is disabled
-        if ( ! function_exists( 'dns_get_record' ) || ! is_callable( 'dns_get_record' ) ) {
-            if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-                error_log( '[EDH Bad Bots] Hostname lookup failed: dns_get_record() is disabled.' );
-            }
-            return '';
-        }
-
-        $hostname = '';
-        
-        try {
-            // Perform a reverse DNS lookup (PTR record)
-            $ptr_records = @dns_get_record( $ip_address, DNS_PTR );
-
-            if ( $ptr_records && ! empty( $ptr_records[0]['target'] ) ) {
-                $resolved = $ptr_records[0]['target'];
-                
-                // Validate the resolved hostname
-                if ( filter_var( $resolved, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME ) || 
-                     preg_match( '/^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$/', $resolved ) ) {
-                    $hostname = $resolved;
-                }
-            }
-        } catch ( Exception $e ) {
-            // Log the error if debug logging is enabled
-            if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only logs when WP_DEBUG_LOG is enabled
-                error_log( '[EDH Bad Bots] Hostname lookup failed for IP ' . $ip_address . ': ' . $e->getMessage() );
+        $is_trusted_suffix = false;
+        foreach ( $trusted_suffixes as $suffix ) {
+            if ( substr( $hostname, -strlen( $suffix ) ) === $suffix ) {
+                $is_trusted_suffix = true;
+                break;
             }
         }
 
-        return $hostname;
+        if ( ! $is_trusted_suffix ) {
+            return false; // Hostname does not match any known crawler domain
+        }
+
+        // Step 3: Forward DNS — resolve hostname back to an IP and confirm it matches
+        $resolved_ip = @gethostbyname( $hostname );
+        return $resolved_ip === $ip;
     }
 
     /**

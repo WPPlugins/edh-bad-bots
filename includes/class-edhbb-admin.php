@@ -165,7 +165,7 @@ class EDHBB_Admin {
 
         // Redirect back to the admin page, maintaining the current tab.
         $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=whitelist' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit;
     }
 
@@ -220,7 +220,7 @@ class EDHBB_Admin {
 
         // Redirect back to the admin page, maintaining the current tab.
         $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=whitelist' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit;
     }
 
@@ -273,9 +273,10 @@ class EDHBB_Admin {
             );
         }
 
-        // Redirect back to the admin page, maintaining the current tab.
-        $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=blocked' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        // Redirect back to the admin page, preserving the current page number.
+        $paged = isset( $_POST['paged'] ) ? absint( $_POST['paged'] ) : 1;
+        $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=blocked&paged=' . $paged );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit;
     }
 
@@ -321,7 +322,7 @@ class EDHBB_Admin {
 
         // Redirect back to the admin page, specifically the 'options' tab, after saving.
         $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=options' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit; // Important: Always exit after a redirect to prevent further script execution.
     }
 
@@ -366,7 +367,7 @@ class EDHBB_Admin {
 
         // Redirect back to the admin page, specifically the 'blocked' tab.
         $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=blocked' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit;
     }
 
@@ -378,36 +379,22 @@ class EDHBB_Admin {
     private function manual_hostname_update() {
         // Get IPs without hostnames (limit to 10 for manual processing)
         $ips_without_hostnames = $this->db->get_blocked_ips_without_hostnames( 10 );
-        
+
         if ( empty( $ips_without_hostnames ) ) {
             return 0; // Nothing to do
         }
-        
-        // Create a blocker instance to access the hostname resolution method
-        $blocker = new EDHBB_Blocker( $this->db );
-        
-        // Use reflection to access the private method
-        $reflection = new ReflectionClass( $blocker );
-        $hostname_method = $reflection->getMethod( 'get_hostname_for_ip' );
-        $hostname_method->setAccessible( true );
-        
+
         $updated_count = 0;
-        
+
         foreach ( $ips_without_hostnames as $ip_address ) {
-            // Use the DNS lookup if available, otherwise fall back to blocker method
-            if ( class_exists( 'EDHBB_DNSLookup' ) ) {
-                $hostname = EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
-            } else {
-                // Fallback to the original blocker method
-                $hostname = $hostname_method->invoke( $blocker, $ip_address );
-            }
-            
+            $hostname = EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
+
             // Update the database with the resolved hostname (even if empty)
             if ( $this->db->update_blocked_bot_hostname( $ip_address, $hostname ) ) {
                 $updated_count++;
             }
         }
-        
+
         return $updated_count;
     }
 
@@ -449,49 +436,20 @@ class EDHBB_Admin {
             wp_die( esc_html__( 'You do not have sufficient permissions to access this page.', 'edh-bad-bots' ) );
         }
 
-        // Clear all DNS caches
-        if ( class_exists( 'EDHBB_DNSLookup' ) ) {
-            // Clear hostname cache
-            global $wpdb;
-            // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Intentionally clearing transient cache for this plugin, caching not applicable for cache clearing operations
-            $wpdb->query( 
-                $wpdb->prepare( 
-                    "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", 
-                    $wpdb->esc_like( '_transient_edhbb_hostname_' ) . '%' 
-                ) 
-            );
-            $wpdb->query( 
-                $wpdb->prepare( 
-                    "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", 
-                    $wpdb->esc_like( '_transient_timeout_edhbb_hostname_' ) . '%' 
-                ) 
-            );
-            // phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
-        }
-
-        // Get ALL blocked IPs (not just ones without hostnames)
-        $all_blocked_ips = $this->db->get_blocked_bots( 0 ); // 0 = no limit
+        // Get blocked IPs capped at 50 to avoid PHP timeout/memory limits on large datasets.
+        $all_blocked_ips = $this->db->get_blocked_bots( 50 );
         $updated_count = 0;
 
         foreach ( $all_blocked_ips as $bot ) {
             $ip_address = $bot['ip_address'];
-            
-            // Force new hostname lookup
-            if ( class_exists( 'EDHBB_DNSLookup' ) ) {
-                $hostname = EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
-            } else {
-                // Fallback method
-                $blocker = new EDHBB_Blocker( $this->db );
-                $reflection = new ReflectionClass( $blocker );
-                $hostname_method = $reflection->getMethod( 'get_hostname_for_ip' );
-                $hostname_method->setAccessible( true );
-                $hostname = $hostname_method->invoke( $blocker, $ip_address );
-                // Ensure we set a clear indicator for empty results in fallback
-                if ( empty( $hostname ) ) {
-                    $hostname = '[No PTR Record]';
-                }
-            }
-            
+
+            // Delete the individual transient before re-resolving so object caches
+            // (Redis, Memcached) are properly invalidated — a direct SQL DELETE would
+            // miss entries stored in RAM rather than the options table.
+            delete_transient( 'edhbb_hostname_' . md5( $ip_address ) );
+
+            $hostname = EDHBB_DNSLookup::get_hostname_for_blocked_ip( $ip_address );
+
             // Update the database
             if ( $this->db->update_blocked_bot_hostname( $ip_address, $hostname ) ) {
                 $updated_count++;
@@ -517,7 +475,7 @@ class EDHBB_Admin {
 
         // Redirect back to the admin page
         $redirect_url = admin_url( 'tools.php?page=' . $this->admin_page_slug . '&tab=blocked' );
-        wp_redirect( esc_url_raw( $redirect_url ) );
+        wp_safe_redirect( esc_url_raw( $redirect_url ) );
         exit;
     }
 }

@@ -28,7 +28,6 @@ class EDHBB_Database {
         $this->whitelisted_ips_table_name = $this->wpdb->prefix . 'edhbb_whitelisted_ips';
         $this->block_duration_days = get_option( 'edhbb_block_duration_days', 30 );
         $this->htaccess_path = ABSPATH . '.htaccess'; // Path to root .htaccess
-        $this->init_filesystem();
     }
 
     /**
@@ -172,10 +171,16 @@ class EDHBB_Database {
      * @return bool True if the column exists, false otherwise.
      */
     private function column_exists( $table_name, $column_name ) {
+        $cache_key = 'edhbb_col_' . md5( $table_name . $column_name );
+        $cached = get_option( $cache_key );
+        if ( $cached !== false ) {
+            return ( '1' === $cached );
+        }
+
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- INFORMATION_SCHEMA queries require literal DB_NAME constant and table names
         $column_exists = $this->wpdb->get_results(
             $this->wpdb->prepare(
-                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS 
+                "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
                  WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = %s",
                 DB_NAME,
                 $table_name,
@@ -184,7 +189,9 @@ class EDHBB_Database {
         );
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
-        return ! empty( $column_exists );
+        $exists = ! empty( $column_exists );
+        update_option( $cache_key, $exists ? '1' : '0', false );
+        return $exists;
     }
 
     /**
@@ -250,6 +257,7 @@ class EDHBB_Database {
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
         if ( $result ) {
+            delete_transient( 'edhbb_bl_' . md5( $ip_address ) );
             $this->update_htaccess_block_rules(); // Update .htaccess when a new bot is blocked, respecting the option.
         }
 
@@ -270,6 +278,7 @@ class EDHBB_Database {
         );
 
         if ( $result ) {
+            delete_transient( 'edhbb_bl_' . md5( $ip_address ) );
             $this->update_htaccess_block_rules(); // Update .htaccess when a bot is unblocked, respecting the option.
         }
 
@@ -293,7 +302,7 @@ class EDHBB_Database {
             "id, ip_address, hostname, blocked_at, expires_at" : 
             "id, ip_address, '' as hostname, blocked_at, expires_at";
 
-        // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
+        // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter -- %i placeholder is valid since WP 6.2; $select_fields is hardcoded, not user input
         $sql = "SELECT {$select_fields} FROM %i WHERE expires_at > %s ORDER BY blocked_at DESC";
         $sql_params = array( $this->blocked_bots_table_name, current_time( 'mysql' ) );
 
@@ -310,7 +319,7 @@ class EDHBB_Database {
             $this->wpdb->prepare( $sql, ...$sql_params ),
             ARRAY_A
         );
-        // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
+        // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared,PluginCheck.Security.DirectDB.UnescapedDBParameter
     }
 
     /**
@@ -323,6 +332,12 @@ class EDHBB_Database {
      * @return bool True if the IP is blocked and not expired, false otherwise.
      */
     public function is_bot_blocked( $ip_address ) {
+        $cache_key = 'edhbb_bl_' . md5( $ip_address );
+        $cached = get_transient( $cache_key );
+        if ( false !== $cached ) {
+            return ( '1' === $cached );
+        }
+
         $this->clean_old_blocked_bots(); // Clean up before checking to ensure accuracy.
 
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
@@ -336,7 +351,9 @@ class EDHBB_Database {
         );
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
-        return ( $result > 0 );
+        $is_blocked = ( $result > 0 );
+        set_transient( $cache_key, $is_blocked ? '1' : '0', 5 * MINUTE_IN_SECONDS );
+        return $is_blocked;
     }
 
     /**
@@ -359,6 +376,7 @@ class EDHBB_Database {
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
         if ($result) {
+            delete_transient( 'edhbb_wl_' . md5( $ip_address ) );
             // Re-update .htaccess rules to ensure whitelisted IPs are not blocked by old rules, respecting the option.
             $this->update_htaccess_block_rules();
         }
@@ -380,6 +398,7 @@ class EDHBB_Database {
         );
 
         if ($result) {
+            delete_transient( 'edhbb_wl_' . md5( $ip_address ) );
             // Re-update .htaccess rules as a whitelisted IP might now be eligible for blocking if it was in blocked list, respecting the option.
             $this->update_htaccess_block_rules();
         }
@@ -408,6 +427,12 @@ class EDHBB_Database {
      * @return bool True if the IP is whitelisted, false otherwise.
      */
     public function is_ip_whitelisted( $ip_address ) {
+        $cache_key = 'edhbb_wl_' . md5( $ip_address );
+        $cached = get_transient( $cache_key );
+        if ( false !== $cached ) {
+            return ( '1' === $cached );
+        }
+
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
         $result = $this->wpdb->get_var(
             $this->wpdb->prepare(
@@ -418,7 +443,9 @@ class EDHBB_Database {
         );
         // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
 
-        return ( $result > 0 );
+        $is_whitelisted = ( $result > 0 );
+        set_transient( $cache_key, $is_whitelisted ? '1' : '0', HOUR_IN_SECONDS );
+        return $is_whitelisted;
     }
 
     /**
@@ -448,6 +475,26 @@ class EDHBB_Database {
     }
 
     /**
+     * Returns the total count of currently active (non-expired) blocked bots.
+     * Used for admin pagination.
+     *
+     * @return int Total number of active blocked bot records.
+     */
+    public function count_blocked_bots() {
+        // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
+        $count = $this->wpdb->get_var(
+            $this->wpdb->prepare(
+                "SELECT COUNT(id) FROM %i WHERE expires_at > %s",
+                $this->blocked_bots_table_name,
+                current_time( 'mysql' )
+            )
+        );
+        // phpcs:enable WordPress.DB.PreparedSQL.NotPrepared
+
+        return (int) $count;
+    }
+
+    /**
      * Gets blocked IPs that have empty or null hostnames for background processing.
      *
      * @param int $limit Maximum number of IPs to return.
@@ -462,7 +509,7 @@ class EDHBB_Database {
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
         $results = $this->wpdb->get_results(
             $this->wpdb->prepare(
-                "SELECT ip_address FROM %i WHERE (hostname IS NULL OR hostname = '' OR hostname = '[No PTR Record]') AND expires_at > %s LIMIT %d",
+                "SELECT ip_address FROM %i WHERE (hostname IS NULL OR hostname = '') AND expires_at > %s LIMIT %d",
                 $this->blocked_bots_table_name,
                 current_time( 'mysql' ),
                 $limit
@@ -480,6 +527,11 @@ class EDHBB_Database {
      * And triggers an .htaccess update to remove expired blocks (if enabled).
      */
     public function clean_old_blocked_bots() {
+        if ( get_transient( 'edhbb_last_cleanup' ) ) {
+            return; // Already ran recently
+        }
+        set_transient( 'edhbb_last_cleanup', true, HOUR_IN_SECONDS );
+
         // phpcs:disable WordPress.DB.PreparedSQL.NotPrepared -- %i placeholder is valid since WordPress 6.2
         $result = $this->wpdb->query(
             $this->wpdb->prepare(
@@ -501,74 +553,55 @@ class EDHBB_Database {
      * or the .htaccess blocking option is toggled.
      */
     public function update_htaccess_block_rules() {
-        // Retrieve the current setting for .htaccess blocking. Defaults to 'no' if not set.
         $enable_htaccess_blocking = get_option( 'edhbb_enable_htaccess_blocking', 'no' ) === 'yes';
 
-        // Check if WP_Filesystem is available.
-        if ( null === $this->wp_filesystem ) {
-            if ( $enable_htaccess_blocking && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only logs when WP_DEBUG_LOG is enabled
-                error_log( '[EDH Bad Bots] WP_Filesystem not available for .htaccess operations.' );
-            }
-            return;
-        }
-
-        // Perform basic checks for .htaccess file existence and writability.
-        if ( ! $this->wp_filesystem->exists( $this->htaccess_path ) || ! $this->wp_filesystem->is_writable( $this->htaccess_path ) ) {
-            // Log an error if .htaccess is expected but not found/writable.
+        if ( ! file_exists( $this->htaccess_path ) || ! wp_is_writable( $this->htaccess_path ) ) {
             if ( $enable_htaccess_blocking && defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
                 // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only logs when WP_DEBUG_LOG is enabled
                 error_log( '[EDH Bad Bots] .htaccess file not found or not writable at: ' . $this->htaccess_path );
             }
-            return; // Cannot proceed if file is inaccessible.
+            return;
         }
 
-        // Get the current content of the .htaccess file.
-        $htaccess_content = $this->wp_filesystem->get_contents( $this->htaccess_path );
+        // insert_with_markers() handles file locking (LOCK_EX) safely, preventing the
+        // race condition that can corrupt .htaccess when concurrent requests write to it.
+        require_once ABSPATH . 'wp-admin/includes/misc.php';
 
-        // Define our unique markers for the plugin's block.
-        $start_marker = '# BEGIN EDH Bad Bots Block';
-        $end_marker = '# END EDH Bad Bots Block';
-
-        // Always remove any existing block first. This ensures we start clean before potentially adding new rules
-        // or leaving the block empty if the option is disabled.
-        if ( strpos( $htaccess_content, $start_marker ) !== false ) {
-            $htaccess_content = preg_replace( "/{$start_marker}.*?{$end_marker}\s*/s", '', $htaccess_content );
+        if ( ! $enable_htaccess_blocking ) {
+            // Blocking disabled — clear any existing plugin rules.
+            insert_with_markers( $this->htaccess_path, 'EDH Bad Bots Block', [] );
+            return;
         }
 
-        // Only generate and insert new rules if the 'enable_htaccess_blocking' option is active.
-        if ( $enable_htaccess_blocking ) {
-            // Retrieve all currently blocked IPs from the database.
-            // Importantly, we filter out any IPs that are also in the whitelist,
-            // as whitelisted IPs should never be blocked by .htaccess rules.
-            $blocked_ips_raw = $this->get_blocked_bots();
-            $blocked_ips_for_htaccess = [];
-            foreach ($blocked_ips_raw as $bot) {
-                if (!$this->is_ip_whitelisted($bot['ip_address'])) {
-                    $blocked_ips_for_htaccess[] = $bot['ip_address'];
-                }
-            }
-
-            $new_rules = '';
-            // If there are IPs to block, generate the .htaccess rules.
-            if ( ! empty( $blocked_ips_for_htaccess ) ) {
-                $new_rules .= "{$start_marker}\n"; // Add our start marker
-                $new_rules .= "<Limit GET POST HEAD>\n"; // Apply rules to specific HTTP methods
-                $new_rules .= "Order Allow,Deny\n"; // Define the order of processing
-                $new_rules .= "Allow from All\n"; // Allow all by default...
-                foreach ( $blocked_ips_for_htaccess as $ip ) {
-                    $new_rules .= "Deny from " . $ip . "\n"; // ...then deny specific IPs
-                }
-                $new_rules .= "</Limit>\n";
-                $new_rules .= "{$end_marker}\n\n"; // Add our end marker and an extra newline
-
-                // Insert the new rules at the very beginning of the .htaccess file.
-                $htaccess_content = $new_rules . $htaccess_content;
+        // Build the filtered list of IPs to block, excluding whitelisted addresses.
+        $blocked_ips_raw = $this->get_blocked_bots();
+        $whitelisted_ips = array_column( $this->get_whitelisted_ips(), 'ip_address' );
+        $blocked_ips_for_htaccess = [];
+        foreach ( $blocked_ips_raw as $bot ) {
+            if ( ! in_array( $bot['ip_address'], $whitelisted_ips, true ) ) {
+                $blocked_ips_for_htaccess[] = $bot['ip_address'];
             }
         }
 
-        // Write the (potentially modified) content back to the .htaccess file.
-        $this->wp_filesystem->put_contents( $this->htaccess_path, $htaccess_content, FS_CHMOD_FILE );
+        if ( empty( $blocked_ips_for_htaccess ) ) {
+            // No IPs to block — remove any existing rules.
+            insert_with_markers( $this->htaccess_path, 'EDH Bad Bots Block', [] );
+            return;
+        }
+
+        // No <Limit> wrapper — rules apply to all HTTP methods (GET, POST, OPTIONS, etc.)
+        // to prevent blocked bots bypassing the block with non-standard verbs.
+        $rules = [
+            'Order Allow,Deny',
+            'Allow from All',
+        ];
+        foreach ( $blocked_ips_for_htaccess as $ip ) {
+            // Note: 'Deny from' may not reliably block IPv6 on all Apache configs.
+            // IPv6 bots are also blocked at PHP level via is_bot_blocked().
+            $rules[] = 'Deny from ' . $ip;
+        }
+
+        insert_with_markers( $this->htaccess_path, 'EDH Bad Bots Block', $rules );
     }
 
     /**
@@ -578,35 +611,18 @@ class EDHBB_Database {
      * @param bool $force_remove Whether to force removal even if option is disabled.
      * Useful for plugin deactivation to ensure a clean uninstall.
      */
-    private function remove_htaccess_block_rules( $force_remove = false ) {
-        // Get the current option status.
+    public function remove_htaccess_block_rules( $force_remove = false ) {
         $enable_htaccess_blocking = get_option( 'edhbb_enable_htaccess_blocking', 'no' ) === 'yes';
 
-        // Only remove rules if .htaccess blocking is currently enabled,
-        // or if explicitly told to force removal (e.g., during plugin deactivation).
         if ( ! $enable_htaccess_blocking && ! $force_remove ) {
             return; // Do nothing if option is off and not forced.
         }
 
-        // Check if WP_Filesystem is available.
-        if ( null === $this->wp_filesystem ) {
+        if ( ! file_exists( $this->htaccess_path ) || ! wp_is_writable( $this->htaccess_path ) ) {
             return;
         }
 
-        // Check file accessibility.
-        if ( ! $this->wp_filesystem->exists( $this->htaccess_path ) || ! $this->wp_filesystem->is_writable( $this->htaccess_path ) ) {
-            return; // Cannot remove if file is inaccessible.
-        }
-
-        $htaccess_content = $this->wp_filesystem->get_contents( $this->htaccess_path );
-
-        $start_marker = '# BEGIN EDH Bad Bots Block';
-        $end_marker = '# END EDH Bad Bots Block';
-
-        // Remove the entire block if it exists within the file.
-        if ( strpos( $htaccess_content, $start_marker ) !== false ) {
-            $htaccess_content = preg_replace( "/{$start_marker}.*?{$end_marker}\s*/s", '', $htaccess_content );
-            $this->wp_filesystem->put_contents( $this->htaccess_path, $htaccess_content, FS_CHMOD_FILE ); // Write back the cleaned content.
-        }
+        require_once ABSPATH . 'wp-admin/includes/misc.php';
+        insert_with_markers( $this->htaccess_path, 'EDH Bad Bots Block', [] );
     }
 }

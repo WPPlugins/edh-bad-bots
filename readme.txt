@@ -2,8 +2,8 @@
 Contributors: EncodeDotHost, nbwpuk
 Tags: Security, Bots, DNS, PTR, Hostname
 Requires at least: 6.2
-Tested up to: 6.8
-Stable tag: 1.4.3
+Tested up to: 6.9
+Stable tag: 1.7.3
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -198,6 +198,53 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 3. Activate the plugin and test your changes
 
 ## Changelog
+
+### Version 1.7.3
+- **Enhancement**: Trap URL now sends `X-Robots-Tag: noindex, nofollow` HTTP header on every response, ensuring search engines cannot index the honeypot URL even if they reach it
+
+### Version 1.7.2
+- **Fix**: Replace `wp_redirect()` with `wp_safe_redirect()` across all admin form handlers
+- **Fix**: Replace `is_writable()` with `wp_is_writable()` for WP Filesystem API compliance
+- **Fix**: Escape block duration integer via `absint()` in help tab output to satisfy `OutputNotEscaped` sniff
+- **Fix**: Suppress `PrefixAllGlobals` sniff in admin view template (template-scoped variables, not true PHP globals)
+- **Update**: Tested up to WordPress 6.9
+
+### Version 1.7.1
+- **Fix**: Removed `<Limit GET POST HEAD>` wrapper from `.htaccess` block rules — bots using other HTTP methods (DELETE, PUT, PATCH, etc.) are now blocked at the server level too
+- **Enhancement**: Background cron hostname resolution batch size increased from 5 to 25 IPs per run, speeding up hostname population on sites with many blocked bots
+- **Performance**: `EDHBB_Admin` class is now only instantiated on admin requests (`is_admin()` guard), saving memory on every frontend page load
+- **Cleanup**: Plugin uninstall now removes all `_transient_edhbb_*` and `_transient_timeout_edhbb_*` entries from the options table for a fully clean uninstall
+
+### Version 1.7.0
+- **Critical fix**: Database migrations now run on plugin updates, not just on activation. A version-based check on `plugins_loaded` ensures schema changes (e.g. the hostname column) are applied even after automatic updates.
+- **Critical fix**: Removed synchronous `gethostbyaddr()`/`gethostbyname()` DNS calls from the frontend trap-hit path. These blocking OS calls could hang PHP workers under a botnet DoS. FCrDNS verification now runs exclusively in the background cron — verified legitimate crawlers are automatically unblocked and whitelisted by the cron job.
+- **Fix**: Replaced manual `preg_replace()`/`put_contents()` `.htaccess` rewrite with WordPress's native `insert_with_markers()`, which uses `LOCK_EX` file locking to prevent `.htaccess` corruption under concurrent requests.
+- **Fix**: Added `uninstall.php` — custom database tables, plugin options, and column-exists cache entries are now fully removed when the plugin is deleted via WP Admin.
+- **Fix**: Unblocking an IP from a paginated admin list now returns the user to the same page instead of resetting to page 1.
+
+### Version 1.6.0
+- **New**: FCrDNS (Forward-Confirmed Reverse DNS) verification on trap hits — verified Googlebot, Bingbot, and other legitimate crawlers are protected from being accidentally blocked. Extensible via the `edhbb_trusted_crawler_domains` filter hook.
+- **Fix**: Plugin deactivation now correctly removes `.htaccess` block rules, matching the documented behaviour. Previously, blocks persisted at the server level after deactivation.
+- **Fix**: Cron scheduling moved into the activation hook — removed a redundant `wp_next_scheduled()` check that ran on every single page load.
+- **Fix**: Force-refresh hostname cache now uses `delete_transient()` per IP instead of a direct SQL `DELETE` query, ensuring compatibility with object caches (Redis, Memcached) used by managed WordPress hosts.
+- **Enhancement**: Blocked bots admin list is now paginated (50 per page) to prevent browser crashes and PHP out-of-memory errors on sites with large numbers of blocked IPs.
+
+### Version 1.5.0
+- **Security**: Fixed IP spoofing vulnerability — `get_client_ip()` now uses only `REMOTE_ADDR`, ignoring spoofable `HTTP_CLIENT_IP` and `HTTP_X_FORWARDED_FOR` headers
+- **Security**: Fixed trap detection false positives — URL path is now compared strictly rather than using loose `strpos` matching, preventing query strings from triggering blocks
+- **Performance**: Eliminated N+1 database queries during `.htaccess` generation — whitelist is now fetched once and checked with `in_array()` instead of a query per blocked IP
+- **Performance**: `init_filesystem()` no longer runs on every frontend page load — filesystem is only initialised when `.htaccess` write operations are actually needed
+- **Performance**: `is_ip_whitelisted()` and `is_bot_blocked()` now cache results in transients, with targeted cache invalidation on add/remove
+- **Performance**: `column_exists()` result is now cached in a WordPress option, eliminating repeated `INFORMATION_SCHEMA` queries
+- **Performance**: `clean_old_blocked_bots()` is now gated by an hourly transient, preventing a DELETE query on every page request
+- **Performance**: Removed synchronous DNS lookup on trap hit — bot is blocked immediately and hostname is resolved by the background cron job
+- **Performance**: Force-refresh-all-hostnames capped at 50 IPs per run to prevent PHP timeout and memory limit issues on large datasets
+- **Fix**: Removed `[No PTR Record]` from the cron retry query — IPs with no PTR record are no longer retried on every hourly run
+- **Fix**: Removed broken `traditional_hostname_lookup()` fallback which passed a raw IP to a PTR lookup (always returned empty)
+- **Fix**: Replaced all `ReflectionClass` usage with direct `EDHBB_DNSLookup::get_hostname_for_blocked_ip()` calls
+- **Fix**: `.htaccess` marker patterns now wrapped in `preg_quote()` for correctness
+- **Fix**: Reduced verbose DNS debug logging — routine start/end messages removed; only error and fallback messages remain
+- **Accessibility**: Added `aria-hidden="true"` to the hidden trap link so screen readers ignore it
 
 ### Version 1.4.3
 - **New**: Advanced DNS lookup system with DNS over HTTPS (DoH) support

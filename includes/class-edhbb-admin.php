@@ -41,6 +41,9 @@ class EDHBB_Admin {
         
         // Handle force refresh all hostnames trigger.
         add_action( 'admin_post_edhbb_force_refresh_all_hostnames', array( $this, 'handle_force_refresh_all_hostnames' ) );
+
+        // Show a warning notice if the robots.txt check found a missing Disallow rule.
+        add_action( 'admin_notices', array( $this, 'render_robots_txt_notice' ) );
     }
 
     /**
@@ -420,6 +423,27 @@ class EDHBB_Admin {
         }
 
         set_transient( 'edhbb_debug_info', $debug_info, 60 );
+    }
+
+    /**
+     * Displays an admin notice when a physical robots.txt is missing the trap URL Disallow rule.
+     * Cleared automatically once the daily cron re-checks and finds the rule is present.
+     */
+    public function render_robots_txt_notice() {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+        if ( ! get_option( 'edhbb_robots_txt_warning' ) ) {
+            return;
+        }
+        $settings_url = admin_url( 'tools.php?page=' . $this->admin_page_slug );
+        echo '<div class="notice notice-warning">';
+        echo '<p>';
+        echo '<strong>' . esc_html__( 'EDH Bad Bots', 'edh-bad-bots' ) . '</strong>: ';
+        echo esc_html__( 'A physical robots.txt file was found on your server that does not include the bot trap Disallow rule. Legitimate crawlers are not being warned away from the trap URL and could be accidentally blocked.', 'edh-bad-bots' );
+        echo ' <a href="' . esc_url( $settings_url ) . '">' . esc_html__( 'View plugin settings', 'edh-bad-bots' ) . '</a>';
+        echo '</p>';
+        echo '</div>';
     }
 
     /**

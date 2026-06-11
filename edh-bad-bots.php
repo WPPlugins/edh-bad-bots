@@ -3,10 +3,10 @@
  * Plugin Name: EDH Bad Bots
  * Plugin URI: https://github.com/EncodeDotHost/edh-bad-bots
  * Description: This plugin is used to block bots that don't honor the robots.txt file from the site.
- * Version: 1.7.3
+ * Version: 1.7.4
  * Requires at least: 6.2
  * Requires PHP: 7.4
- * Tested up to: 6.9
+ * Tested up to: 7.0
  * Author: EncodeDotHost
  * Author URI: https://encode.host
  * Contributor: EncodeDotHost, nbwpuk
@@ -30,7 +30,7 @@ if(!defined('ABSPATH')) exit;
  */
 define( 'EDHBB_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'EDHBB_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'EDHBB_VERSION', '1.7.3' );
+define( 'EDHBB_VERSION', '1.7.4' );
 
 /**
  * Include core plugin files.
@@ -50,9 +50,10 @@ register_activation_hook( __FILE__, 'edhbb_activate_plugin' );
 register_deactivation_hook( __FILE__, 'edhbb_deactivate_plugin' );
 
 /**
- * Register the cron action handler.
+ * Register the cron action handlers.
  */
 add_action( 'edhbb_update_hostnames_cron', 'edhbb_update_missing_hostnames' );
+add_action( 'edhbb_check_robots_txt_cron', 'edhbb_check_robots_txt' );
 
 /**
  * Activation callback function.
@@ -66,6 +67,11 @@ function edhbb_activate_plugin() {
     if ( ! wp_next_scheduled( 'edhbb_update_hostnames_cron' ) ) {
         wp_schedule_event( time(), 'hourly', 'edhbb_update_hostnames_cron' );
     }
+
+    // Schedule the daily robots.txt validation cron job once on activation.
+    if ( ! wp_next_scheduled( 'edhbb_check_robots_txt_cron' ) ) {
+        wp_schedule_event( time(), 'daily', 'edhbb_check_robots_txt_cron' );
+    }
 }
 
 /**
@@ -74,6 +80,8 @@ function edhbb_activate_plugin() {
  */
 function edhbb_deactivate_plugin() {
     wp_clear_scheduled_hook( 'edhbb_update_hostnames_cron' );
+    wp_clear_scheduled_hook( 'edhbb_check_robots_txt_cron' );
+    delete_option( 'edhbb_robots_txt_warning' );
 
     // Remove .htaccess block rules on deactivation, as advertised in the readme.
     $edh_database = new EDHBB_Database();
@@ -153,6 +161,39 @@ function edhbb_update_missing_hostnames() {
         }
 
         usleep( 100000 ); // 100ms delay
+    }
+}
+
+/**
+ * Daily cron: check that the trap URL Disallow exists in a physical robots.txt file.
+ * If WordPress is serving robots.txt dynamically (no physical file), our filter always
+ * adds the Disallow, so no check is needed. Only a physical file can omit it.
+ */
+function edhbb_check_robots_txt() {
+    // Only relevant when the site is publicly indexed.
+    if ( '1' !== get_option( 'blog_public' ) ) {
+        delete_option( 'edhbb_robots_txt_warning' );
+        return;
+    }
+
+    $robots_path = ABSPATH . 'robots.txt';
+
+    // No physical file — WordPress generates robots.txt via our filter. Always safe.
+    if ( ! file_exists( $robots_path ) ) {
+        delete_option( 'edhbb_robots_txt_warning' );
+        return;
+    }
+
+    $site_url_parts = wp_parse_url( site_url() );
+    $hash = wp_hash( 'site-' . $site_url_parts['host'] . '-disallow-rule-' . $site_url_parts['scheme'] );
+
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents
+    $content = @file_get_contents( $robots_path );
+
+    if ( false !== $content && strpos( $content, $hash ) !== false ) {
+        delete_option( 'edhbb_robots_txt_warning' );
+    } else {
+        update_option( 'edhbb_robots_txt_warning', '1', false );
     }
 }
 

@@ -2,8 +2,8 @@
 Contributors: EncodeDotHost, nbwpuk
 Tags: Security, Bots, DNS, PTR, Hostname
 Requires at least: 6.2
-Tested up to: 6.9
-Stable tag: 1.7.3
+Tested up to: 7.0
+Stable tag: 1.7.4
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -24,7 +24,8 @@ EDH Bad Bots is an intelligent bot detection and blocking system that protects y
 - **IP Whitelist Management**: Protect trusted IPs from ever being blocked
 - **Enhanced Admin Interface**: Clean dashboard with hostname display, manual hostname updates, and debug tools
 - **Background Processing**: Automated hostname resolution via WordPress cron jobs
-- **Zero False Positives**: Legitimate search engine bots that follow robots.txt rules are never affected
+- **Legitimate Crawler Protection**: Synchronous FCrDNS verification prevents Googlebot and similar crawlers from being blocked, even if robots.txt is misconfigured
+- **robots.txt Health Check**: Daily cron monitors for a physical robots.txt missing the trap Disallow rule and alerts the admin
 - **Database Optimization**: Automatic cleanup of expired blocks to maintain performance
 - **Security-First Design**: All forms include proper nonce verification and user capability checks
 
@@ -38,7 +39,8 @@ The plugin implements a sophisticated honeypot system:
 4. **Bot Detection**: When bad bots ignore robots.txt and follow the hidden link, they're identified
 5. **Automatic Blocking**: Detected bot IPs are blocked with configurable duration and immediate effect
 6. **Hostname Resolution**: PTR record lookups identify the hostname/organization behind blocked IPs
-7. **Legitimate Bot Protection**: Good bots (like Googlebot) respect robots.txt and never trigger the trap
+7. **Legitimate Crawler Guard**: If a request to the trap URL carries a Googlebot, Bingbot, or similar User-Agent, FCrDNS is run synchronously before any block decision. Verified crawlers are whitelisted on the spot; spoofed UAs are blocked normally.
+8. **robots.txt Health Check**: A daily cron fetches and validates the site's robots.txt. If a physical file is missing the Disallow rule, an admin notice is shown until the issue is resolved.
 
 ## Installation
 
@@ -155,10 +157,14 @@ The plugin offers two blocking approaches:
 - `template_redirect`: Bot trap detection
 - `wp_footer`: Hidden link injection
 - `admin_menu`: Admin page registration
-- `edhbb_update_hostnames_cron`: Background hostname resolution
+- `admin_notices`: robots.txt misconfiguration warning
+- `edhbb_update_hostnames_cron`: Background hostname resolution (hourly)
+- `edhbb_check_robots_txt_cron`: robots.txt Disallow validation (daily)
 
 ### Filters
 - `robots_txt`: Adds disallow rule to robots.txt
+- `edhbb_trusted_crawler_domains`: Customise the FCrDNS hostname suffixes used to identify legitimate crawlers (e.g. `.googlebot.com`)
+- `edhbb_trusted_crawler_ua_patterns`: Customise the User-Agent tokens that trigger a synchronous FCrDNS check on trap hits (e.g. `googlebot`, `bingbot`)
 
 ## File Structure
 
@@ -198,6 +204,11 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 3. Activate the plugin and test your changes
 
 ## Changelog
+
+### Version 1.7.4
+- **Enhancement**: Synchronous FCrDNS guard on trap hits — when a request to the trap URL carries a Googlebot, Bingbot, or similar User-Agent, Forward-Confirmed Reverse DNS is run immediately before any block decision. Verified legitimate crawlers are whitelisted on the spot; spoofed UAs are blocked normally. Eliminates the previous up-to-one-hour window where a real crawler could be blocked while waiting for the background cron.
+- **Enhancement**: Daily `edhbb_check_robots_txt_cron` — checks whether a physical robots.txt file on the server is missing the trap URL Disallow rule. If so, an admin notice is displayed until the file is corrected. Has no effect when WordPress is serving robots.txt dynamically (the filter always includes the rule).
+- **New filter**: `edhbb_trusted_crawler_ua_patterns` — allows customising which User-Agent tokens trigger the synchronous FCrDNS pre-check (default: `googlebot`, `bingbot`, `slurp`, `duckduckbot`, `baiduspider`, `yandexbot`).
 
 ### Version 1.7.3
 - **Enhancement**: Trap URL now sends `X-Robots-Tag: noindex, nofollow` HTTP header on every response, ensuring search engines cannot index the honeypot URL even if they reach it
@@ -336,19 +347,33 @@ This project is licensed under the GPL v3 or later.
 
 **EncodeDotHost**
 - Website: [https://encode.host](https://encode.host)
-- GitHub: [@EncodeDotHost](https://github.com/EncodeDotHost)
+- GitHub: [@EncodeDotHost](https://github.com/EncodeDotHost/edh-bad-bots)
 
-### Contributors
-- [@nbwpuk](https://github.com/nbwpuk)
 
 ## Support
 
-For support, please visit [https://encode.host](https://encode.host) or create an issue on the GitHub repository.
+For support, please visit the support forum: [https://wordpress.org/support/plugin/edh-bad-bots/](https://wordpress.org/support/plugin/edh-bad-bots/)
 
 ## Frequently Asked Questions
 
 ### Will this block legitimate search engines?
-No! Legitimate search engines like Google, Bing, and others respect robots.txt files and will never hit the trap URL.
+Extremely unlikely. In normal operation, legitimate crawlers like Googlebot respect the `Disallow` rule in robots.txt and never reach the trap URL. As a second layer of protection, if a crawler with a recognised User-Agent (Googlebot, Bingbot, etc.) does hit the trap — for example because of a misconfigured robots.txt — the plugin runs Forward-Confirmed Reverse DNS (FCrDNS) synchronously before making any block decision. If the IP is verified as a genuine crawler, it is whitelisted on the spot and the request is allowed through. Bots that merely spoof a crawler User-Agent but fail FCrDNS are still blocked normally.
+
+### What if my robots.txt file is wrong and doesn't include the Disallow rule?
+The plugin runs a daily cron job (`edhbb_check_robots_txt_cron`) that reads your site's robots.txt and checks for the trap URL Disallow rule. If the rule is missing, an admin notice is displayed in your WordPress dashboard until the file is corrected. Even without the Disallow rule, the synchronous FCrDNS guard (see above) prevents verified legitimate crawlers from being blocked if they happen to reach the trap URL.
+
+### Can I add extra crawlers to the legitimate crawler check?
+Yes. The User-Agent tokens used to trigger the synchronous FCrDNS pre-check are controlled by the `edhbb_trusted_crawler_ua_patterns` filter. By default the list covers `googlebot`, `bingbot`, `slurp` (Yahoo), `duckduckbot`, `baiduspider`, and `yandexbot`. You can extend it in your theme's `functions.php` or a mu-plugin:
+
+```php
+add_filter( 'edhbb_trusted_crawler_ua_patterns', function( $patterns ) {
+    $patterns[] = 'applebot';
+    $patterns[] = 'petalbot';
+    return $patterns;
+} );
+```
+
+The hostname suffixes used in the FCrDNS verification step are similarly extensible via the `edhbb_trusted_crawler_domains` filter.
 
 ### How long are bots blocked for?
 Bots are blocked for a configurable duration (default 30 days) that you can adjust in the Options tab. You can manually unblock them earlier if needed.

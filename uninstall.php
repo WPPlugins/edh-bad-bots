@@ -24,6 +24,7 @@ $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}edhbb_whitelisted_ips" );
 delete_option( 'edhbb_enable_htaccess_blocking' );
 delete_option( 'edhbb_block_duration_days' );
 delete_option( 'edhbb_db_version' );
+delete_option( 'edhbb_robots_txt_warning' );
 
 // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
 

@@ -120,12 +120,52 @@ class EDHBB_Blocker {
                 return;
             }
 
+            // If the UA looks like a trusted crawler (Googlebot, Bingbot, etc.), run FCrDNS
+            // synchronously before blocking. This protects against a misconfigured robots.txt
+            // sending a real crawler to the trap. Only fires on rare trap hits with a matching UA.
+            $user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
+            if ( $this->looks_like_trusted_crawler( $user_agent ) ) {
+                if ( self::is_verified_legitimate_crawler( $client_ip ) ) {
+                    $this->db->add_whitelisted_ip( $client_ip );
+                    return;
+                }
+                // UA matched but FCrDNS failed — spoofed UA, fall through to block.
+            }
+
             // Block immediately with empty hostname; the cron job resolves it in the background.
             // FCrDNS verification runs in the background cron — if the resolved hostname turns
             // out to belong to a legitimate crawler, the cron auto-removes and whitelists it.
             $this->db->add_blocked_bot( $client_ip, '' );
             $this->block_request_action( $client_ip, true ); // Pass true to indicate it's a trap hit block
         }
+    }
+
+    /**
+     * Returns true if the User-Agent string contains a known trusted crawler token.
+     * Used as a cheap pre-filter before running synchronous FCrDNS on trap hits.
+     *
+     * @param string $user_agent The raw User-Agent string.
+     * @return bool
+     */
+    private function looks_like_trusted_crawler( string $user_agent ): bool {
+        if ( empty( $user_agent ) ) {
+            return false;
+        }
+        $ua_lower = strtolower( $user_agent );
+        $patterns = apply_filters( 'edhbb_trusted_crawler_ua_patterns', [
+            'googlebot',
+            'bingbot',
+            'slurp',
+            'duckduckbot',
+            'baiduspider',
+            'yandexbot',
+        ] );
+        foreach ( $patterns as $pattern ) {
+            if ( strpos( $ua_lower, strtolower( $pattern ) ) !== false ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

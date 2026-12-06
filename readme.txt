@@ -3,7 +3,7 @@ Contributors: EncodeDotHost, nbwpuk
 Tags: Security, Bots, DNS, PTR, Hostname
 Requires at least: 6.2
 Tested up to: 7.0
-Stable tag: 1.7.4
+Stable tag: 1.7.5
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -168,7 +168,6 @@ The plugin offers two blocking approaches:
 
 ## File Structure
 
-```
 edh-bad-bots/
 ├── admin/
 │   └── views/
@@ -186,7 +185,6 @@ edh-bad-bots/
 ├── edh-bad-bots.php            # Main plugin file
 ├── LICENSE
 └── readme.txt
-```
 
 ## Screenshots
 1. Allow list management
@@ -197,18 +195,17 @@ edh-bad-bots/
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
-### Development Setup
-
-1. Clone the repository to your WordPress plugins directory
-2. Ensure you have a WordPress development environment running
-3. Activate the plugin and test your changes
-
 ## Changelog
+
+### Version 1.7.5
+- **Fix**: The trap URL Disallow rule is now added to the first existing `User-agent: *` group in robots.txt instead of a second `User-agent: *` group at the end of the file. Parsers that use only the first matching group, or that use blank lines to divide records, did not apply the rule in the second group. If no `User-agent: *` group exists, a new group is added after a blank line.
 
 ### Version 1.7.4
 - **Enhancement**: Synchronous FCrDNS guard on trap hits — when a request to the trap URL carries a Googlebot, Bingbot, or similar User-Agent, Forward-Confirmed Reverse DNS is run immediately before any block decision. Verified legitimate crawlers are whitelisted on the spot; spoofed UAs are blocked normally. Eliminates the previous up-to-one-hour window where a real crawler could be blocked while waiting for the background cron.
 - **Enhancement**: Daily `edhbb_check_robots_txt_cron` — checks whether a physical robots.txt file on the server is missing the trap URL Disallow rule. If so, an admin notice is displayed until the file is corrected. Has no effect when WordPress is serving robots.txt dynamically (the filter always includes the rule).
 - **New filter**: `edhbb_trusted_crawler_ua_patterns` — allows customising which User-Agent tokens trigger the synchronous FCrDNS pre-check (default: `googlebot`, `bingbot`, `slurp`, `duckduckbot`, `baiduspider`, `yandexbot`).
+- **Enhancement**: Deactivation now removes the `edhbb_check_robots_txt_cron` schedule and the `edhbb_robots_txt_warning` option. Uninstall also removes the option.
+- **Update**: Tested up to WordPress 7.0
 
 ### Version 1.7.3
 - **Enhancement**: Trap URL now sends `X-Robots-Tag: noindex, nofollow` HTTP header on every response, ensuring search engines cannot index the honeypot URL even if they reach it

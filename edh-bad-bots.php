@@ -3,7 +3,7 @@
  * Plugin Name: EDH Bad Bots
  * Plugin URI: https://github.com/EncodeDotHost/edh-bad-bots
  * Description: This plugin is used to block bots that don't honor the robots.txt file from the site.
- * Version: 1.7.4
+ * Version: 1.7.5
  * Requires at least: 6.2
  * Requires PHP: 7.4
  * Tested up to: 7.0
@@ -16,7 +16,7 @@
  * @package edh-bad-bots
  * @author EncodeDotHost
  * @contributor nbwpuk
- * @version 1.7.3
+ * @version 1.7.5
  * @link https://github.com/EncodeDotHost/edh-bad-bots
  * @license GPL v3 or later
  */
@@ -30,7 +30,7 @@ if(!defined('ABSPATH')) exit;
  */
 define( 'EDHBB_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'EDHBB_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'EDHBB_VERSION', '1.7.4' );
+define( 'EDHBB_VERSION', '1.7.5' );
 
 /**
  * Include core plugin files.
@@ -220,19 +220,56 @@ add_filter( 'robots_txt', function( $output, $public ) {
 
         $path     = ( ! empty( $site_url[ 'path' ] ) ) ? $site_url[ 'path' ] : '';
 
-        $output .= "\n";
-        $output .= "User-agent: * \n";
-
         /**
          * Add new disallow.
          */
-        $output .= "Disallow: $path/{$hash}/\n";
+        $output = edhbb_add_trap_rule_to_robots_txt( (string) $output, "Disallow: $path/{$hash}/" );
 
     }
 
     return $output;
 
 }, 99, 2 ); // Priority 99, Number of Arguments 2.
+
+/**
+ * Adds the trap Disallow rule to robots.txt content.
+ *
+ * The rule goes into the first existing "User-agent: *" group, directly after its
+ * User-agent lines. A second "*" group is not safe: a parser that uses only the first
+ * matching group, or that uses blank lines to divide records, does not apply it.
+ * If no "*" group exists, a new group is added after a blank line.
+ *
+ * @param string $output    The existing robots.txt content.
+ * @param string $rule_line The full Disallow line for the trap URL.
+ * @return string The robots.txt content with the trap rule.
+ */
+function edhbb_add_trap_rule_to_robots_txt( string $output, string $rule_line ): string {
+    $lines      = preg_split( '/\r\n|\r|\n/', $output );
+    $line_count = count( $lines );
+
+    for ( $i = 0; $i < $line_count; $i++ ) {
+        if ( ! preg_match( '/^\s*user-agent\s*:\s*\*\s*(#.*)?$/i', $lines[ $i ] ) ) {
+            continue;
+        }
+
+        // Go to the last line of this run of User-agent lines.
+        while ( $i + 1 < $line_count && preg_match( '/^\s*user-agent\s*:/i', $lines[ $i + 1 ] ) ) {
+            $i++;
+        }
+
+        array_splice( $lines, $i + 1, 0, array( $rule_line ) );
+
+        return rtrim( implode( "\n", $lines ) ) . "\n";
+    }
+
+    // No "User-agent: *" group exists. Add one, with a blank line before it.
+    $output = rtrim( $output );
+    if ( '' !== $output ) {
+        $output .= "\n\n";
+    }
+
+    return $output . "User-agent: *\n" . $rule_line . "\n";
+}
 
 /**
  * Add a hidden nofollow link to the site's footer.
